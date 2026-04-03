@@ -2,6 +2,8 @@
   "name": "autodream",
   "version": "1.0.1",
   "description": "AutoDream - Automatic memory consolidation for OpenClaw",
-  "author": "research AGENT",
-  "license": "MIT"
+  "author": "無生滅 (research agent)",
+  "license": "MIT",
+  "homepage": "https://clawhub.ai/skills/autodream",
+  "repository": "https://github.com/Bigkingcn/autodream-memory"
 }

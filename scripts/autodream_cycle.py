@@ -24,6 +24,18 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 
+# ============== 常量配置 ==============
+
+# Session 扫描节流：10 分钟（避免频繁扫描）
+SESSION_SCAN_INTERVAL_MS = 10 * 60 * 1000
+
+# 记忆文件数量限制：避免 OOM
+MAX_MEMORY_FILES = 200
+
+# frontmatter 最大行数
+FRONTMATTER_MAX_LINES = 30
+
+
 # ============== 工具函数 ==============
 
 def now_iso() -> str:
@@ -52,6 +64,43 @@ def stable_id(text: str) -> str:
     return "ad_" + hashlib.sha256(canonical(text).encode("utf-8")).hexdigest()[:16]
 
 
+def parse_frontmatter(content: str) -> Dict:
+    """
+    解析 YAML frontmatter
+    
+    格式:
+    ---
+    type: decision
+    description: 技术栈选择
+    created_at: 2026-04-01
+    ---
+    
+    返回:
+    {"type": "decision", "description": "技术栈选择", "created_at": "2026-04-01"}
+    """
+    if not content.startswith("---"):
+        return {}
+    
+    try:
+        # 查找结束标记
+        end = content.index("---", 3)
+        yaml_content = content[4:end].strip()
+        
+        # 简单 YAML 解析（无需额外依赖）
+        result = {}
+        for line in yaml_content.split("\n"):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" in line:
+                key, value = line.split(":", 1)
+                result[key.strip()] = value.strip().strip('"').strip("'")
+        
+        return result
+    except (ValueError, IndexError):
+        return {}
+
+
 def parse_relative_dates(text: str, reference_date: datetime) -> str:
     """
     将相对日期转换为绝对日期
@@ -64,17 +113,17 @@ def parse_relative_dates(text: str, reference_date: datetime) -> str:
     
     # 常见相对日期模式
     patterns = [
-        (r'\b昨天\b', (today - timedelta(days=1)).isoformat()),
-        (r'\b前天\b', (today - timedelta(days=2)).isoformat()),
-        (r'\b今天\b', today.isoformat()),
-        (r'\b明天\b', (today + timedelta(days=1)).isoformat()),
-        (r'\b上周\b', (today - timedelta(days=7)).isoformat()),
-        (r'\b本周\b', today.isoformat()),
-        (r'\b下周\b', (today + timedelta(days=7)).isoformat()),
-        (r'\b上个月\b', (today.replace(day=1) - timedelta(days=1)).strftime('%Y-%m')),
-        (r'\b这个月\b', today.strftime('%Y-%m')),
-        (r'\b前几天\b', (today - timedelta(days=3)).isoformat()),
-        (r'\b最近\b', (today - timedelta(days=7)).isoformat()),
+        (r'昨天', (today - timedelta(days=1)).isoformat()),
+        (r'前天', (today - timedelta(days=2)).isoformat()),
+        (r'今天', today.isoformat()),
+        (r'明天', (today + timedelta(days=1)).isoformat()),
+        (r'上周', (today - timedelta(days=7)).isoformat()),
+        (r'本周', today.isoformat()),
+        (r'下周', (today + timedelta(days=7)).isoformat()),
+        (r'上个月', (today.replace(day=1) - timedelta(days=1)).strftime('%Y-%m')),
+        (r'这个月', today.strftime('%Y-%m')),
+        (r'前几天', (today - timedelta(days=3)).isoformat()),
+        (r'最近', (today - timedelta(days=7)).isoformat()),
     ]
     
     result = text
@@ -92,10 +141,11 @@ def detect_contradiction(entry1: Dict, entry2: Dict) -> bool:
     - 同一主题但决策相反（如"使用 Redis" vs "使用 Memcached"）
     - 同一文件但状态不同（如"文件存在" vs "文件已删除"）
     """
-    text1 = canonical(entry1.get("text", ""))
-    text2 = canonical(entry2.get("text", ""))
+    # 使用原始文本（保留中文）进行检测
+    text1 = entry1.get("text", "").lower()
+    text2 = entry2.get("text", "").lower()
     
-    # 对立词检测
+    # 对立词检测（中英文）
     opposites = [
         ("使用", "弃用"),
         ("启用", "禁用"),
@@ -104,6 +154,8 @@ def detect_contradiction(entry1: Dict, entry2: Dict) -> bool:
         ("创建", "销毁"),
         ("prefer", "avoid"),
         ("use", "remove"),
+        ("open", "close"),
+        ("enable", "disable"),
     ]
     
     for word1, word2 in opposites:
@@ -152,7 +204,8 @@ def phase1_orientation(workspace: Path) -> Dict:
         "memory_files": [...],
         "total_entries": int,
         "memory_md_lines": int,
-        "topics": [...]
+        "topics": [...],
+        "memory_headers": [...]  # 带 frontmatter 信息的头部
     }
     """
     print("📍 阶段 1: Orientation - 建立记忆状态地图")
@@ -162,6 +215,7 @@ def phase1_orientation(workspace: Path) -> Dict:
         "total_entries": 0,
         "memory_md_lines": 0,
         "topics": [],
+        "memory_headers": [],  # 新增：带 frontmatter 的头部信息
         "timestamp": now_iso()
     }
     
@@ -175,26 +229,75 @@ def phase1_orientation(workspace: Path) -> Dict:
     # 检查 memory/ 目录
     memory_dir = workspace / "memory"
     if memory_dir.exists():
-        # 日常记忆文件
+        files_collected = 0
+        
+        # 日常记忆文件（限制数量）
         for f in sorted(memory_dir.glob("20*.md")):
+            if files_collected >= MAX_MEMORY_FILES:
+                print(f"   ⚠️  已达到记忆文件上限 ({MAX_MEMORY_FILES})，跳过剩余文件")
+                break
+            
             result["memory_files"].append(str(f))
+            files_collected += 1
+            
+            # 读取 frontmatter
+            try:
+                content = f.read_text(encoding="utf-8", errors="ignore")
+                frontmatter = parse_frontmatter(content)
+                
+                # 添加头部信息
+                result["memory_headers"].append({
+                    "filename": str(f.name),
+                    "filepath": str(f),
+                    "mtime_ms": f.stat().st_mtime * 1000,
+                    "type": frontmatter.get("type", "unknown"),
+                    "description": frontmatter.get("description", ""),
+                })
+            except Exception as e:
+                pass
+            
             entries = extract_entries_from_file(f)
             result["total_entries"] += len(entries)
         
-        # 主题记忆文件
+        # 主题记忆文件（限制数量）
         topics_dir = memory_dir / "topics"
-        if topics_dir.exists():
+        if topics_dir.exists() and files_collected < MAX_MEMORY_FILES:
             for f in topics_dir.glob("*.md"):
+                if files_collected >= MAX_MEMORY_FILES:
+                    break
+                
                 result["memory_files"].append(str(f))
                 result["topics"].append(f.stem)
+                files_collected += 1
+                
+                # 读取 frontmatter
+                try:
+                    content = f.read_text(encoding="utf-8", errors="ignore")
+                    frontmatter = parse_frontmatter(content)
+                    
+                    result["memory_headers"].append({
+                        "filename": str(f.name),
+                        "filepath": str(f),
+                        "mtime_ms": f.stat().st_mtime * 1000,
+                        "type": frontmatter.get("type", "topic"),
+                        "description": frontmatter.get("description", ""),
+                    })
+                except:
+                    pass
+                
                 entries = extract_entries_from_file(f)
                 result["total_entries"] += len(entries)
         
-        # 共享记忆文件
+        # 共享记忆文件（限制数量）
         shared_dir = memory_dir / "shared"
-        if shared_dir.exists():
+        if shared_dir.exists() and files_collected < MAX_MEMORY_FILES:
             for f in shared_dir.glob("*.md"):
+                if files_collected >= MAX_MEMORY_FILES:
+                    break
+                
                 result["memory_files"].append(str(f))
+                files_collected += 1
+                
                 entries = extract_entries_from_file(f)
                 result["total_entries"] += len(entries)
     
@@ -203,9 +306,17 @@ def phase1_orientation(workspace: Path) -> Dict:
 
 
 def extract_entries_from_file(path: Path) -> List[Dict]:
-    """从 Markdown 文件提取记忆条目"""
+    """
+    从 Markdown 文件提取记忆条目
+    
+    支持：
+    - 列表项（- * 数字.）
+    - frontmatter 元数据
+    - 特定格式行（rule: lesson: 等）
+    """
     entries = []
     in_code = False
+    frontmatter_end_line = 0
     
     try:
         content = path.read_text(encoding="utf-8", errors="ignore")
@@ -213,8 +324,30 @@ def extract_entries_from_file(path: Path) -> List[Dict]:
         print(f"   ⚠️ 无法读取 {path}: {e}")
         return entries
     
+    # 解析 frontmatter
+    frontmatter = parse_frontmatter(content)
+    
+    # 如果有 frontmatter，计算结束行号
+    if frontmatter:
+        try:
+            lines = content.split("\n")
+            in_frontmatter = False
+            for i, line in enumerate(lines):
+                if line.strip() == "---":
+                    if not in_frontmatter:
+                        in_frontmatter = True
+                    else:
+                        frontmatter_end_line = i + 1  # 结束标记的下一行
+                        break
+        except:
+            pass
+    
     for idx, raw in enumerate(content.splitlines(), start=1):
         line = raw.strip()
+        
+        # 跳过 frontmatter 区域
+        if frontmatter_end_line > 0 and idx <= frontmatter_end_line:
+            continue
         
         # 跳过代码块
         if line.startswith("```"):
@@ -239,12 +372,16 @@ def extract_entries_from_file(path: Path) -> List[Dict]:
                 text = line
         
         if text and len(text) >= 24:
-            entries.append({
+            entry = {
                 "id": stable_id(text),
                 "text": text,
                 "source_file": str(path),
                 "source_line": idx,
-            })
+            }
+            # 如果有 frontmatter，添加元数据
+            if frontmatter:
+                entry["metadata"] = frontmatter
+            entries.append(entry)
     
     return entries
 
@@ -525,6 +662,7 @@ def load_state(workspace: Path) -> Dict:
         return {
             "last_run": None,
             "last_run_ts": 0,
+            "last_session_scan_ts": 0,  # Session 扫描节流
             "session_count_since_last": 0,
         }
 
@@ -561,12 +699,25 @@ def should_trigger(state: Dict, workspace: Path, config: Dict) -> Tuple[bool, st
     触发条件：
     - 距上次运行 ≥ 24 小时 且
     - 自上次运行后 ≥ 5 次会话
+    
+    Session 扫描节流：
+    - 距上次 Session 扫描 ≥ 10 分钟（避免频繁扫描）
     """
+    now = datetime.now(timezone.utc).timestamp()
+    
+    # Session 扫描节流检查
+    last_scan_ts = state.get("last_session_scan_ts", 0)
+    time_since_scan = (now - last_scan_ts) * 1000  # 毫秒
+    
+    if time_since_scan < SESSION_SCAN_INTERVAL_MS:
+        remaining = (SESSION_SCAN_INTERVAL_MS - time_since_scan) / 1000 / 60
+        return False, f"Session 扫描节流（{remaining:.1f} 分钟后可重新扫描）"
+    
+    # 首次运行检查
     if not state.get("last_run_ts"):
         return True, "首次运行"
     
     last_run_ts = state["last_run_ts"]
-    now = datetime.now(timezone.utc).timestamp()
     
     hours_since = (now - last_run_ts) / 3600
     sessions_since = count_sessions_since(workspace, last_run_ts)
@@ -581,6 +732,85 @@ def should_trigger(state: Dict, workspace: Path, config: Dict) -> Tuple[bool, st
         return False, f"间隔不足 {interval_hours} 小时（当前 {hours_since:.1f} 小时）"
     
     return False, f"会话数不足 {min_sessions} 次（当前 {sessions_since} 次）"
+
+
+# ============== Task 状态追踪 ==============
+
+def write_dream_state(workspace: Path, state: Dict):
+    """
+    写入 Dream 状态（Task 生命周期追踪）
+    
+    状态文件：memory/autodream/.dream_state.json
+    格式:
+    {
+        "status": "running" | "completed" | "failed",
+        "started_at": ISO,
+        "completed_at": ISO,
+        "phase": "orientation" | "gather" | "consolidate" | "prune",
+        "entries_processed": int,
+        "error": str | None
+    }
+    """
+    state_file = workspace / "memory" / "autodream" / ".dream_state.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def update_dream_phase(workspace: Path, phase: str, entries_processed: int = 0):
+    """更新 Dream 阶段状态"""
+    state_file = workspace / "memory" / "autodream" / ".dream_state.json"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except:
+        state = {
+            "status": "running",
+            "started_at": now_iso(),
+            "completed_at": None,
+            "phase": phase,
+            "entries_processed": entries_processed,
+            "error": None,
+        }
+    
+    state["phase"] = phase
+    state["entries_processed"] = entries_processed
+    write_dream_state(workspace, state)
+
+
+def mark_dream_completed(workspace: Path, error: str = None):
+    """标记 Dream 完成"""
+    state_file = workspace / "memory" / "autodream" / ".dream_state.json"
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except:
+        state = {}
+    
+    state["status"] = "failed" if error else "completed"
+    state["completed_at"] = now_iso()
+    state["error"] = error
+    write_dream_state(workspace, state)
+
+
+# ============== Analytics 埋点 ==============
+
+def log_analytics_event(workspace: Path, event: str, data: Dict):
+    """
+    记录 Analytics 事件
+    
+    事件文件：memory/autodream/.autodream_analytics.jsonl
+    格式：JSONL（每行一个事件）
+    """
+    log_file = workspace / "memory" / "autodream" / ".autodream_analytics.jsonl"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    
+    entry = {
+        "event": event,
+        "timestamp": now_iso(),
+        "version": "1.0.2",
+        **data
+    }
+    
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 # ============== 主流程 ==============
@@ -662,21 +892,73 @@ def main():
             print(f"⏸️  暂不运行：{reason}")
             print(f"   使用 --force 强制运行")
             return
+        
+        # 更新 Session 扫描时间戳（节流）
+        state["last_session_scan_ts"] = datetime.now(timezone.utc).timestamp()
+        save_state(workspace, state)
     
     print(f"🚀 AutoDream 整理开始")
     print(f"   工作区：{workspace}")
     
-    # 阶段 1: Orientation
-    orientation = phase1_orientation(workspace)
+    # 初始化 Task 状态
+    if not args.dry_run:
+        write_dream_state(workspace, {
+            "status": "running",
+            "started_at": now_iso(),
+            "completed_at": None,
+            "phase": "orientation",
+            "entries_processed": 0,
+            "error": None,
+        })
+        
+        # 记录 Analytics 事件：开始
+        log_analytics_event(workspace, "autodream_started", {
+            "trigger": "force" if args.force else "scheduled",
+            "hours_since_last": (datetime.now(timezone.utc).timestamp() - state.get("last_run_ts", 0)) / 3600,
+        })
     
-    # 阶段 2: Gather Signal
-    signals = phase2_gather_signal(workspace, orientation)
+    try:
+        # 阶段 1: Orientation
+        update_dream_phase(workspace, "orientation", 0)
+        orientation = phase1_orientation(workspace)
+        
+        # 阶段 2: Gather Signal
+        update_dream_phase(workspace, "gather", orientation.get("total_entries", 0))
+        signals = phase2_gather_signal(workspace, orientation)
+        
+        # 阶段 3: Consolidation
+        update_dream_phase(workspace, "consolidate", orientation.get("total_entries", 0))
+        consolidation = phase3_consolidation(workspace, orientation, signals)
+        
+        # 阶段 4: Prune and Index
+        update_dream_phase(workspace, "prune", consolidation.get("final_count", 0))
+        prune_result = phase4_prune_and_index(workspace, consolidation)
+        
+        # 标记完成
+        if not args.dry_run:
+            mark_dream_completed(workspace, None)
+            
+            # 记录 Analytics 事件：完成
+            log_analytics_event(workspace, "autodream_completed", {
+                "duration_seconds": (datetime.now(timezone.utc).timestamp() - state.get("last_run_ts", 0)),
+                "entries_processed": consolidation.get("final_count", 0),
+                "pruned_count": len(consolidation.get("pruned", [])),
+                "merged_count": len(consolidation.get("merged", [])),
+            })
     
-    # 阶段 3: Consolidation
-    consolidation = phase3_consolidation(workspace, orientation, signals)
-    
-    # 阶段 4: Prune and Index
-    prune_result = phase4_prune_and_index(workspace, consolidation)
+    except Exception as e:
+        # 异常处理
+        if not args.dry_run:
+            mark_dream_completed(workspace, str(e))
+            
+            # 记录 Analytics 事件：失败
+            log_analytics_event(workspace, "autodream_failed", {
+                "error": str(e),
+                "phase": "unknown",
+            })
+        
+        print(f"❌ AutoDream 整理失败：{e}")
+        raise
     
     # 生成报告
     if not args.dry_run:
